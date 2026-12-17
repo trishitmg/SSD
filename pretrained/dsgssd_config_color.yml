@@ -1,0 +1,40 @@
+model:
+  in_channels: 3
+  window_rad: 5
+  feat_ch: 192
+  drunet_nc:
+    - 64
+    - 128
+    - 256
+    - 384
+  drunet_nb: 2
+  qk_ch: 96
+  n_heads: 8
+
+training:
+  gpu_id: 0
+  loss: mse
+  seed: 42
+  optimizer: Adam
+  color_mode: rgb
+  sigma_min: 0.0
+  sigma_max: 50.0
+  sigma_val: 25.0
+  patch_size: 128
+  batch_size: 8
+  epochs: 510000
+  lr: 1e-4
+  lr_diff: false
+  guide_image_noise_factor: 0.0
+  lr_scheduler: cosine
+  lr_milestones_divider: 10
+  lr_gamma: 0.5
+  lr_min: 5e-7
+  lr_warmup_iterations: 100000
+  out_folder: pretrained/dsgssd/color
+  num_workers: 1
+  val_freq: 30000
+  save_freq: 30000
+  in_folder: /data/datasets
+  train_ds_ver: '2'
+  no_normalize_sigma: false

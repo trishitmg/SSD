@@ -1,0 +1,21 @@
+# Python 3.10 - 3.12
+#
+# conda: conda create -n metrossd python=3.12.12 pip -y && conda activate metrossd && pip install -r requirements.txt
+#
+# The default Linux wheels of torch 2.5.1 use CUDA 12.4. For another CUDA version
+# (or CPU only), add e.g. --extra-index-url https://download.pytorch.org/whl/cu121
+# (or .../whl/cpu) to the pip install command.
+
+torch==2.5.1
+torchvision==0.20.1
+
+numpy==1.26.4
+scipy==1.13.1
+scikit-image==0.24.0
+opencv-python==4.10.0.84
+h5py==3.12.1
+hdf5storage==0.1.19
+pandas==2.2.3
+matplotlib==3.9.2
+plotext==5.3.2
+PyYAML==6.0.2
