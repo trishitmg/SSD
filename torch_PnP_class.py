@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import plotext as plt_term
 import torch
-from scipy.ndimage import zoom
+import torch.nn.functional as F
 from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.metrics import structural_similarity as ssim
 
@@ -29,7 +29,7 @@ class img_PnP:
 
     def __init__(self, image_path, forward_model_name, forward_model_args=None,
                  noise_level=0.00, color_mode='RGB', crop=False, crop_size=(256, 256),
-                 seed_val=7, save_path="./results/"):
+                 seed_val=7, save_path="./results/", batch_index=0, batch_size=1):
         '''
         image_path: path to the image (.pt tensor for MRI)
         forward_model_name: 'deblurring', 'superresolution' or 'mri'
@@ -42,12 +42,20 @@ class img_PnP:
         crop: centre-crop the image to crop_size
         seed_val: seed for reproducibility
         save_path: output folder for images and CSV histories
+        batch_index, batch_size: deblurring / superresolution only. Position of this image in the
+            (alphabetically sorted) batch run to reproduce, and the number of images in that run.
+            The batch class draws one noise tensor for all images, so the noise depends on both.
         '''
         if color_mode not in ('RGB', 'L'):
             raise ValueError(f"Invalid color_mode: {color_mode}. Must be 'RGB' or 'L'.")
         if forward_model_name not in FORWARD_MODELS:
             raise ValueError(
                 f"Invalid forward_model: {forward_model_name}. Must be one of {FORWARD_MODELS}")
+
+        if not 0 <= batch_index < batch_size:
+            raise ValueError(f"batch_index must be in [0, {batch_size - 1}], got {batch_index}")
+        self.batch_index = batch_index
+        self.batch_size = batch_size
 
         self.recons_status = "Not Reconstructed"
         self.image_path = image_path
@@ -60,10 +68,17 @@ class img_PnP:
             self.image = imread_uint(image_path, n_channels=self.n_channels).astype(np.float32) / 255.0
 
         if crop:
-            if isinstance(crop_size, (list, tuple)):
+            if not isinstance(crop_size, (list, tuple)):
+                crop_size = (crop_size, crop_size)
+            if forward_model_name == "mri":
                 self.image = crop_center(self.image, crop_size[0], crop_size[1])
             else:
-                self.image = crop_center(self.image, crop_size, crop_size)
+                # Same offset as the batch loader: (H - h) // 2, not H//2 - h//2
+                # (one pixel apart for an even side and an odd crop, e.g. SR x3).
+                crop_w, crop_h = crop_size
+                top = (self.image.shape[0] - crop_h) // 2
+                left = (self.image.shape[1] - crop_w) // 2
+                self.image = self.image[top:top + crop_h, left:left + crop_w]
 
         self.forward_model = forward_model_name
         self.forward_model_args = {} if forward_model_args is None else forward_model_args
@@ -73,15 +88,23 @@ class img_PnP:
         os.makedirs(self.save_path, exist_ok=True)
         self.init_image()
 
-    def init_image(self):
-        self.set_forward_model()
-
+    def _set_seeds(self):
         np.random.seed(self.seed_val)
         torch.manual_seed(self.seed_val)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(self.seed_val)
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
+
+    def init_image(self):
+        # Deblurring / SR are seeded before the operator set-up, as in the batch
+        # class: get_op_norm consumes the CPU generator, so on CPU the noise only
+        # matches with this order. MRI keeps seeding after the set-up.
+        if self.forward_model != "mri":
+            self._set_seeds()
+        self.set_forward_model()
+        if self.forward_model == "mri":
+            self._set_seeds()
 
         self.apply_forward_model()
         self.set_start_image()
@@ -141,20 +164,26 @@ class img_PnP:
         print(f"Operator norm: {self.op_norm}, i.e step size should be <= {2/self.op_norm**2:.4f}.")
 
     def apply_forward_model(self):
-        img = torch.from_numpy(self.image).permute(2, 0, 1).unsqueeze(0).to(self.device)
         if self.forward_model == "mri":
+            img = torch.from_numpy(self.image).permute(2, 0, 1).unsqueeze(0).to(self.device)
             observed = self.fwd_op_mri(img)
             self.observed_tensor = observed + complex_gaussian_noise_like(observed, self.noise_level)
             self.observed = self.observed_tensor.cpu().squeeze(0).permute(1, 2, 0).numpy()
         else:
-            observed = self.A_function(img, **self.A_kwargs).cpu().squeeze(0).permute(1, 2, 0).numpy()
-            self.observed = observed + np.random.normal(0, self.noise_level, observed.shape)
-            self.observed_tensor = torch.from_numpy(
-                self.observed).permute(2, 0, 1).unsqueeze(0).float().to(self.device)
+            # Same draw as the batch class: randn_like on the whole observed batch,
+            # then keep this image's row. The batch is built the same way because the
+            # values randn_like returns depend on the memory layout (channels_last
+            # here), so a plain torch.randn(B, C, H, W) differs for RGB.
+            batch = torch.from_numpy(np.repeat(self.image[np.newaxis], self.batch_size, axis=0))
+            batch = self.A_function(batch.permute(0, 3, 1, 2).float().to(self.device), **self.A_kwargs)
+            if self.noise_level > 0:
+                batch = batch + torch.randn_like(batch) * self.noise_level
+            self.observed = self._t2np(batch[self.batch_index:self.batch_index + 1])
+            self.observed_tensor = self._np2t(self.observed)
 
     def set_start_image(self):
         '''
-        init: 'observed' (y, spline-upsampled for SR, A^H y for MRI), 'transpose' /
+        init: 'observed' (y, bicubic-upsampled for SR, A^H y for MRI), 'transpose' /
         'adjoint' (A^T y), 'zeros', 'ones', 'uniform_random', 'normal_random', 'clean'.
         Unknown values fall back to 'observed'.
         '''
@@ -176,7 +205,9 @@ class img_PnP:
         elif self.sf == 1:
             self.start_image = self.observed.copy()
         else:
-            self.start_image = zoom(self.observed, (self.sf, self.sf, 1))
+            # Must stay the same call as the batch class, so both start identically.
+            self.start_image = self._t2np(F.interpolate(
+                self.observed_tensor, scale_factor=self.sf, mode='bicubic', align_corners=False))
 
         if self.forward_model != "mri":
             self.FB, self.FBC, self.F2B, self.FBFy = pre_calculate_prox(

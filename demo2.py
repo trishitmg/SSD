@@ -10,8 +10,8 @@ args = parser.parse_args()
 
 # PnP hyperparameters for each denoiser
 PARAMS = {
-    'MetroSSD': dict(sigma=0.05, warmup_sigma=0.05, warmup_iters=30, step_size=75),
-    'DsgSSD':   dict(sigma=0.05, warmup_sigma=0.05, warmup_iters=30, step_size=75),
+    'MetroSSD': dict(sigma=0.06, warmup_sigma=0.06, warmup_iters=30, step_size=100),
+    'DsgSSD':   dict(sigma=0.06, warmup_sigma=0.06, warmup_iters=30, step_size=100),
 }
 p = PARAMS[args.denoiser]
 
